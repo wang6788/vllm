@@ -4,7 +4,7 @@
 from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import hisparse_host_pool_gib
+from vllm.config.kv_transfer import hisparse_host_pool_gib, hisparse_node_pool_enabled
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
@@ -346,11 +346,26 @@ def create_hisparse_layout(
         for spec in source_group.kv_cache_specs.values()
         if not isinstance(spec, MLAAttentionSpec)
     ]
-    shared_host_pool = not gqa_source_specs and use_shared_hisparse_host_pool(
-        vllm_config
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    node_pool = hisparse_node_pool_enabled(transfer)
+    page_bytes = source_group.page_size_bytes
+    if node_pool:
+        if transfer is None or transfer._hisparse_dp_session is None:
+            raise ValueError(
+                "node_host_pool_gib requires one local multiprocess DP launch"
+            )
+        if gqa_source_specs:
+            raise ValueError(
+                "node_host_pool_gib currently requires replicated MLA source pages"
+            )
+        from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
+
+        page_bytes = _get_kv_cache_bytes_per_block([source_group], KVCacheLayout.LBNHC)
+    shared_host_pool = node_pool or (
+        not gqa_source_specs and use_shared_hisparse_host_pool(vllm_config)
     )
     host_block_stride = get_hisparse_host_block_stride(
-        source_group.page_size_bytes,
+        page_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
@@ -368,19 +383,24 @@ def create_hisparse_layout(
     gpu_block_size = source_group.block_size
     min_host_blocks = cdiv(vllm_config.model_config.max_model_len, gpu_block_size) + 2
     if host_num_blocks < min_host_blocks:
+        budget_key = "node_host_pool_gib" if node_pool else "host_pool_gib"
         raise ValueError(
             f"HiSparse host pool holds {host_num_blocks * gpu_block_size} tokens "
             f"but max_model_len needs {min_host_blocks * gpu_block_size}; "
-            f"increase host_pool_gib to at least "
+            f"increase {budget_key} to at least "
             f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
         )
     logger.info_once(
-        "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
-        "%.2f GiB %s.",
+        "HiSparse host pool: %.2f GiB %s holds %d tokens; pinning %.2f GiB %s.",
         host_budget / GiB_bytes,
+        "per node" if node_pool else "per replica",
         host_num_blocks * gpu_block_size,
         host_num_blocks * host_block_stride / GiB_bytes,
-        "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
+        "per node"
+        if node_pool
+        else (
+            "per replica, shared by its TP ranks" if shared_host_pool else "per rank"
+        ),
     )
 
     return HiSparseLayout(
@@ -486,6 +506,8 @@ def get_hisparse_kv_cache_config(
         size / 2**30,
         num_blocks,
     )
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    session = getattr(transfer, "_hisparse_dp_session", None)
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
@@ -493,6 +515,11 @@ def get_hisparse_kv_cache_config(
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
+        hisparse_dp_pool_dir=session[0] if session else None,
+        hisparse_dp_size=session[1] if session else 1,
+        hisparse_dp_rank=vllm_config.parallel_config.data_parallel_index
+        if session
+        else 0,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),

@@ -828,6 +828,37 @@ def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"host_pool_gib": 2}, (False, 2)),
+        ({"node_host_pool_gib": 3.5}, (True, 3.5)),
+        ({"node_host_pool_gib": 1, "host_pool_gib": 1}, None),
+        ({"node_host_pool_gib": 0}, None),
+        ({"node_host_pool_gib": float("inf")}, None),
+    ],
+)
+def test_hisparse_node_pool_budget(extra, expected):
+    from vllm.config.kv_transfer import (
+        hisparse_host_pool_gib,
+        hisparse_node_pool_enabled,
+    )
+
+    transfer = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+    )
+    if expected is None:
+        with pytest.raises(ValueError):
+            hisparse_host_pool_gib(transfer)
+    else:
+        assert (
+            hisparse_node_pool_enabled(transfer),
+            hisparse_host_pool_gib(transfer),
+        ) == expected
+
+
 def test_hisparse_rejects_disabled_hybrid_kv_cache_manager(monkeypatch):
     monkeypatch.setattr(
         current_platform,

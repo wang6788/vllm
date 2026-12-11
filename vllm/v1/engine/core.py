@@ -131,6 +131,9 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
+    _idle_input_timeout: float | None = None
+    _on_idle_timeout: Callable[[], None] | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -266,6 +269,11 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+        if kv_cache_config.hisparse_dp_pool_dir is not None:
+            from vllm.v1.hisparse.shared_host_pool import HostPoolPressure
+
+            self.step_fn, self._on_idle_timeout = HostPoolPressure.engine_hooks(self)
+            self._idle_input_timeout = HostPoolPressure.poll_interval
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -744,7 +752,7 @@ class EngineCore:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def step_with_batch_queue(
-        self,
+        self, *, drain: bool = False
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
         Note that if nothing to output in this step, None is returned.
@@ -769,7 +777,7 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.has_requests():
+        if not drain and self.deferred_step is None and self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -1844,9 +1852,14 @@ class EngineCoreProc(EngineCore):
             block = self.process_input_queue_block
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                    req = self.input_queue.get(
+                        block=block, timeout=self._idle_input_timeout
+                    )
                 self._handle_client_request(*req)
             except queue.Empty:
+                if block and self._on_idle_timeout is not None:
+                    self._on_idle_timeout()
+                    continue
                 break
             if not block:
                 break

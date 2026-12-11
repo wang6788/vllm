@@ -161,7 +161,7 @@ def _create_hisparse_host_events(
     device: torch.device,
 ) -> tuple[torch.Event, torch.Event]:
     backend = get_hisparse_backend()
-    if shared_host_region is None:
+    if shared_host_region is None or get_tp_group().world_size == 1:
         return torch.Event(), torch.Event()
 
     events: tuple[torch.Event, torch.Event] | None = None
@@ -417,10 +417,10 @@ class HiSparseConnectorWorker:
         self.host_write_event = self.host_write_events[self._next_host_write_event]
         self._next_host_write_event ^= 1
         torch.accelerator.current_stream().wait_event(previous_host_write_event)
-        if self.shared_host_region is not None and not num_tokens:
+        if not num_tokens:
             # Without a forward, no TP collective keeps rank 0 from recording
             # a shared event again before every rank has issued its wait.
-            get_tp_group().barrier()
+            self._barrier_host_readers()
         self._release_completed_dma_descriptors()
         self._dma_submitted = False
         mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
@@ -531,8 +531,13 @@ class HiSparseConnectorWorker:
                 self.host_num_blocks,
                 host_block_copies,
             )
+        self._barrier_host_readers()
+
+    def _barrier_host_readers(self) -> None:
         if self.shared_host_region is not None:
-            get_tp_group().barrier()
+            group = get_tp_group()
+            if group.world_size != 1:
+                group.barrier()
 
     def invalidate_blocks(
         self, block_ids: list[int], request_state_indices: torch.Tensor
@@ -947,6 +952,9 @@ class HiSparseConnectorWorker:
         self._release_completed_dma_descriptors()
 
     def _finish_previous_step(self) -> None:
+        self.submit_pending_host_writes()
+
+    def submit_pending_host_writes(self) -> None:
         """Mirror the previous step's draft-layer rows, then hand its pages over.
 
         Runs before this step's work, so after the previous step's drafter.

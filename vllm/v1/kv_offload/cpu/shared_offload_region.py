@@ -362,6 +362,10 @@ class SharedOffloadRegion:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
 
+    def retain_backing_files(self) -> None:
+        """Transfer ownership of the paths to the caller for future openers."""
+        self._creator = False
+
     def prefault_ranges(
         self, shard: tuple[int, int] | None = None
     ) -> list[tuple[int, int]]:

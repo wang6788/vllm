@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vllm.distributed.kv_events import MEDIUM_CPU
@@ -20,7 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     trim_null_head,
 )
-from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
+from vllm.v1.hisparse.block_pool import LeasedHostBlockPool, SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -37,6 +38,7 @@ from vllm.v1.request import Request
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+    from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -2824,7 +2826,7 @@ class SinkFullAttentionManager(FullAttentionManager):
 
 
 class HiSparseSourceManager(FullAttentionManager):
-    """Host-tier manager with a private pool; publishes hashes once durable.
+    """Host-tier manager with local APC; publishes hashes once durable.
 
     Every page gets a host block: allocation fails when the host pool cannot
     back it, so each GPU-resident page can be written back and later reclaimed.
@@ -2844,10 +2846,17 @@ class HiSparseSourceManager(FullAttentionManager):
         self.new_block_ids = []
         return []
 
-    def bind_host_pool(self, num_blocks: int) -> None:
+    def bind_host_pool(
+        self, num_blocks: int, allocator: "SharedHostBlockAllocator | None" = None
+    ) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        pool = (
+            SharedEventQueueBlockPool
+            if allocator is None
+            else partial(LeasedHostBlockPool, allocator=allocator)
+        )
+        self.block_pool = pool(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -2886,10 +2895,10 @@ class HiSparseSourceManager(FullAttentionManager):
         prefill_end: int = 0,
     ) -> int:
         assert self.coordinator is not None
-        available = self.block_pool.get_num_free_blocks()
+        import_reservation = 0
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
             num_tokens += self.coordinator.import_step_tokens
-            available -= self.coordinator.reserved_import_pages
+            import_reservation = self.coordinator.reserved_import_pages
             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
         required = super().get_num_blocks_to_allocate(
             request_id,
@@ -2899,9 +2908,17 @@ class HiSparseSourceManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
+        required += import_reservation
+        if isinstance(self.block_pool, LeasedHostBlockPool):
+            # Counting is also used by scheduler probes. Acquire only when
+            # KVCacheManager commits this particular admission.
+            self.block_pool.record_requirement(
+                required, full_sequence=apply_admission_cap
+            )
+            return 0
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
-        if required > available:
+        if required > self.block_pool.get_num_free_blocks():
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
         return 0
@@ -2979,6 +2996,8 @@ class HiSparseSourceManager(FullAttentionManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None
+        if isinstance(self.block_pool, LeasedHostBlockPool):
+            self.block_pool.clear_demand(request_id)
         self.coordinator.free(request_id)
         return super().pop_blocks_for_free(request_id)
 

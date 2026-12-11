@@ -48,6 +48,30 @@ host only their active tail pages, plus one request being admitted at its full
 footprint. Host-pool metrics are listed in
 [Metrics](../usage/metrics.md#hisparse-kv-connector-metrics).
 
+## Sharing host capacity between local DP replicas
+
+For replicated MLA source pages, configure `node_host_pool_gib` on a standalone
+`HiSparseConnector` to allocate a single host backing at startup. The setting is
+a budget for the whole launch. Choose either this setting or `host_pool_gib`.
+For example, the following configuration shares 16 GiB between two local DP
+replicas and enables each replica's local prefix cache:
+
+```bash
+vllm serve MODEL --data-parallel-size 2 --enable-prefix-caching \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"node_host_pool_gib":16}}'
+```
+
+The local launcher creates a private directory on `/dev/shm`. Provision enough
+shared memory for the backing and ownership metadata. Both DP schedulers lease
+stable block IDs from the same pool. Under pressure an idle or busy replica
+can evict a local cached page and return the ID after its workers finish using
+it. Each replica keeps its own prefix hashes, device indexer and hot cache.
+Sending a prompt to a cold second replica still performs prefill.
+
+This mode requires a single local multiprocess launch, with PP, PCP and DCP
+set to one. Each replica keeps its own TP host writer. Worker failure ends
+the session; a new launch creates a fresh pool.
+
 ## QSA models
 
 For Qwen4Exp QSA models, configure `HiSparseConnector` to offload the main K/V

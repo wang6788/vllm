@@ -700,6 +700,11 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        host_pool = getattr(self.kv_cache_manager, "leased_host_pool", None)
+        if host_pool is not None:
+            host_pool.begin_scheduling(
+                prioritize=self.policy == SchedulingPolicy.PRIORITY
+            )
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -894,6 +899,7 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Schedule newly needed KV blocks for the request.
+            deferred_for_host = False
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -904,6 +910,15 @@ class Scheduler(SchedulerInterface):
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    if (
+                        host_pool is not None
+                        and host_pool.last_host_waiter == request.request_id
+                        and host_pool.host_wait_owner != request.request_id
+                    ):
+                        # Another request represents this DP's outstanding Host demand.
+                        deferred_for_host = True
                         break
 
                     if (
@@ -969,6 +984,9 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if deferred_for_host:
+                    req_index += 1
+                    continue
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1512,6 +1530,12 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if (
+                        host_pool is not None
+                        and host_pool.last_host_waiter == request_id
+                    ):
+                        skip_request(request_queue)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
