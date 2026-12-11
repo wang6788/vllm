@@ -27,6 +27,17 @@ class HiSparseBackend:
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
 
+    def supports_node_host_pool(self, tensor_parallel_size: int) -> bool:
+        """Whether the backend can map node-shared pages for this TP group."""
+        return False
+
+    def pin_node_host_tensor(self, tensor: torch.Tensor) -> bool:
+        """Return True if the backend registered the entire shared host mapping.
+
+        Otherwise the runtime registers block-aligned ranges via pin_tensor.
+        """
+        return False
+
     def unpin_tensor(self, tensor: torch.Tensor) -> None:
         raise NotImplementedError
 
@@ -81,6 +92,10 @@ class HiSparseBackend:
 
 class CUDAHiSparseBackend(HiSparseBackend):
     supports_shared_host_pool = True
+
+    def supports_node_host_pool(self, tensor_parallel_size: int) -> bool:
+        # A singleton has no peer that must wait on an IPC mirror event.
+        return tensor_parallel_size == 1 or self.supports_shared_host_pool
 
     def check_available(self) -> None:
         names = (

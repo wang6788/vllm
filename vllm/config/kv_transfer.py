@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import math
 import uuid
 from dataclasses import field
 from typing import Any, Literal, get_args
@@ -13,9 +14,9 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
-def hisparse_host_pool_gib(
+def _hisparse_extra_config(
     kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
+) -> dict[str, Any] | None:
     if kv_transfer_config is None:
         return None
     if kv_transfer_config.kv_connector == "MultiConnector":
@@ -36,15 +37,40 @@ def hisparse_host_pool_gib(
     ]
     if len(entries) > 1:
         raise ValueError("Only one HiSparseConnector may be configured")
-    if not entries:
+    return entries[0] if entries else None
+
+
+def hisparse_node_pool_enabled(kv_transfer_config: "KVTransferConfig | None") -> bool:
+    extra = _hisparse_extra_config(kv_transfer_config)
+    return extra is not None and "node_host_pool_gib" in extra
+
+
+def hisparse_host_pool_gib(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> float | None:
+    extra = _hisparse_extra_config(kv_transfer_config)
+    if extra is None:
         return None
-    host_pool_gib = entries[0].get("host_pool_gib")
-    if host_pool_gib is None:
-        raise ValueError("HiSparseConnector requires host_pool_gib")
-    host_pool_gib = float(host_pool_gib)
-    if host_pool_gib <= 0:
-        raise ValueError("HiSparseConnector host_pool_gib must be positive")
-    return host_pool_gib
+    key = "host_pool_gib"
+    if "node_host_pool_gib" in extra:
+        if key in extra:
+            raise ValueError("Set only one of host_pool_gib and node_host_pool_gib")
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_connector == "MultiConnector"
+        ):
+            raise ValueError(
+                "node_host_pool_gib requires a standalone HiSparseConnector"
+            )
+        key = "node_host_pool_gib"
+    if extra.get(key) is None:
+        raise ValueError(
+            "HiSparseConnector requires host_pool_gib or node_host_pool_gib"
+        )
+    size = float(extra[key])
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError(f"HiSparseConnector {key} must be finite and positive")
+    return size
 
 
 class KVCacheAccess(enum.IntFlag):
@@ -118,6 +144,11 @@ class KVTransferConfig:
     """Policy for handling KV cache load failures.
     'recompute': reschedule the request to recompute failed blocks
     'fail': immediately fail the request with an error finish reason (default)"""
+
+    _hisparse_dp_session: tuple[str, int] | None = field(
+        default=None, init=False, repr=False
+    )
+    """Shared directory and original DP size assigned by the local launcher."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

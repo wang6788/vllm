@@ -867,6 +867,12 @@ class KVCacheConfig:
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
 
+    hisparse_dp_pool_dir: str | None = None
+    """Launcher-owned directory shared by the engine's local DP processes."""
+
+    hisparse_dp_size: int = 1
+    hisparse_dp_rank: int = 0
+
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 

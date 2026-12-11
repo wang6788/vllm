@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import fcntl
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
@@ -258,12 +261,29 @@ class HiSparseHostPool:
             ]
             assert config.hisparse_host_num_blocks is not None
             assert config.hisparse_host_block_stride is not None
-            self.pinned, self.shared_region = allocate_hisparse_host_pools(
-                self.vllm_config,
-                tensor_sizes,
-                config.hisparse_host_num_blocks,
-                config.hisparse_host_block_stride,
-            )
+            if config.hisparse_dp_pool_dir is None:
+                self.pinned, self.shared_region = allocate_hisparse_host_pools(
+                    self.vllm_config,
+                    tensor_sizes,
+                    config.hisparse_host_num_blocks,
+                    config.hisparse_host_block_stride,
+                )
+            else:
+                backend = get_hisparse_backend()
+                tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+                if not backend.supports_node_host_pool(tp_size):
+                    raise ValueError(
+                        f"{type(backend).__name__} does not support a HiSparse "
+                        f"node host pool with TP={tp_size}."
+                    )
+                region = open_hisparse_dp_host_region(config)
+                self.pinned = _pin_hisparse_host_region(
+                    region,
+                    tensor_sizes,
+                    config.hisparse_host_num_blocks,
+                    node_shared=True,
+                )
+                self.shared_region = region
             self.registered = self.shared_region.base_tensor
             self.backing = self.registered[:size]
         else:
@@ -335,10 +355,74 @@ def allocate_hisparse_host_pools(
         populate_shard=(tp_group.rank_in_group, tp_group.world_size),
         num_segments=REGION_SEGMENTS,
     )
+    return _pin_hisparse_host_region(region, tensor_sizes, num_blocks), region
+
+
+def open_hisparse_dp_host_region(config: KVCacheConfig) -> SharedOffloadRegion:
+    """Open the launch-owned backing, publishing its layout after pre-fault."""
+    assert config.hisparse_dp_pool_dir is not None
+    assert config.hisparse_host_num_blocks is not None
+    assert config.hisparse_host_block_stride is not None
+    directory = Path(config.hisparse_dp_pool_dir)
+    path = directory / "host-kv.mmap"
+    (group_id,) = config.host_group_ids
+    group = config.kv_cache_groups[group_id]
+    layout = json.dumps(
+        {
+            "blocks": config.hisparse_host_num_blocks,
+            "stride": config.hisparse_host_block_stride,
+            "tensors": [asdict(t) for t in config.kv_cache_tensors if t.host_resident],
+            "specs": {name: repr(spec) for name, spec in group.kv_cache_specs.items()},
+        },
+        sort_keys=True,
+    )
+    size = config.hisparse_host_num_blocks * config.hisparse_host_block_stride
+    with (directory / "host-kv.layout").open("a+", encoding="utf-8") as manifest:
+        fcntl.flock(manifest, fcntl.LOCK_EX)
+        manifest.seek(0)
+        published = manifest.read()
+        if published and published != layout:
+            raise ValueError("HiSparse DP host pool workers have different KV layouts.")
+        if bool(published) != path.exists():
+            raise RuntimeError("HiSparse DP host pool backing is incomplete.")
+        region = SharedOffloadRegion(
+            engine_id="",
+            mmap_path=str(path),
+            num_chunks=1,
+            rank=None,
+            kv_bytes_per_chunk=size,
+            cpu_page_size=size,
+            creator_memory_check=check_hisparse_host_memory,
+            num_segments=REGION_SEGMENTS,
+            populate=False,
+        )
+        try:
+            if not published:
+                region.prefault(0, size)
+                manifest.write(layout)
+                manifest.flush()
+            region.retain_backing_files()
+        except BaseException:
+            region.cleanup()
+            raise
+    return region
+
+
+def _pin_hisparse_host_region(
+    region: SharedOffloadRegion,
+    tensor_sizes: list[int],
+    num_blocks: int,
+    *,
+    node_shared: bool = False,
+) -> list[torch.Tensor]:
     pinned: list[torch.Tensor] = []
     try:
+        if node_shared and get_hisparse_backend().pin_node_host_tensor(
+            region.base_tensor
+        ):
+            return [region.base_tensor]
         for start, end in host_registration_ranges(
-            tensor_sizes, num_blocks, num_blocks * host_block_stride
+            tensor_sizes, num_blocks, region.total_size_bytes
         ):
             tensor = region.base_tensor[start:end]
             pin_tensor(tensor)
@@ -346,7 +430,12 @@ def allocate_hisparse_host_pools(
     except Exception:
         release_pinned_state(pinned, region)
         raise
-    return pinned, region
+    return pinned
+
+
+_unreleased_host_pins: dict[
+    int, tuple[list[torch.Tensor], SharedOffloadRegion | None]
+] = {}
 
 
 def release_pinned_state(
@@ -356,33 +445,28 @@ def release_pinned_state(
     """Synchronize and release registered host KV pools."""
     if pinned_host_pools or shared_host_region is not None:
         backend = get_hisparse_backend()
+        release_start = time.perf_counter()
+        freed_bytes = 0
         try:
             torch.accelerator.synchronize()
-        except RuntimeError as e:
+            while pinned_host_pools:
+                tensor = pinned_host_pools[-1]
+                backend.unpin_tensor(tensor)
+                freed_bytes += tensor.nbytes
+                pinned_host_pools.pop()
+        except RuntimeError as error:
+            # Keep storage alive while the driver might still access it.
+            _unreleased_host_pins[id(pinned_host_pools)] = (
+                pinned_host_pools,
+                shared_host_region,
+            )
             logger.warning(
-                "HiSparse: device context unusable at teardown (%s); leaving "
-                "%d host-pool tensors pinned for kernel exit reclaim.",
-                e,
+                "HiSparse: host teardown failed (%s); retaining %d registered "
+                "tensors until device process exit.",
+                error,
                 len(pinned_host_pools),
             )
             return
-
-        release_start = time.perf_counter()
-        freed_bytes = 0
-        while pinned_host_pools:
-            tensor = pinned_host_pools[-1]
-            try:
-                backend.unpin_tensor(tensor)
-            except RuntimeError as error:
-                logger.warning(
-                    "HiSparse: host unregister failed (%s); leaving "
-                    "%d host-pool tensors pinned for kernel exit reclaim.",
-                    error,
-                    len(pinned_host_pools),
-                )
-                break
-            freed_bytes += tensor.nbytes
-            pinned_host_pools.pop()
         if freed_bytes:
             logger.info(
                 "HiSparse: unpinned %.1f GiB of host pool in %.1fs.",
@@ -392,6 +476,7 @@ def release_pinned_state(
 
     if shared_host_region is not None:
         shared_host_region.cleanup()
+    _unreleased_host_pins.pop(id(pinned_host_pools), None)
 
 
 def hisparse_prefill_staging_remap(

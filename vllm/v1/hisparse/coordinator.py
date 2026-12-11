@@ -19,6 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseSourceManager,
     SingleTypeKVCacheManager,
 )
+from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
 from vllm.v1.hisparse.types import (
     ACTIVE_TAIL_PAGES,
     SparseKVOffloadCommand,
@@ -139,7 +140,19 @@ class HiSparseCoordinator:
                 self.host_group_id = group_id
                 self.host_manager = manager
                 manager.coordinator = self
-                manager.bind_host_pool(num_host_blocks)
+                allocator = None
+                if kv_cache_config.hisparse_dp_pool_dir is not None:
+                    from vllm.v1.hisparse.shared_host_pool import (
+                        SharedHostBlockAllocator,
+                    )
+
+                    allocator = SharedHostBlockAllocator(
+                        kv_cache_config.hisparse_dp_pool_dir,
+                        kv_cache_config.hisparse_dp_rank,
+                        kv_cache_config.hisparse_dp_size,
+                        num_host_blocks,
+                    )
+                manager.bind_host_pool(num_host_blocks, allocator)
         self.transition_watermark = 0
         if self.resident_managers:
             assert self.host_manager is not None
@@ -1150,5 +1163,7 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
+    if isinstance(coordinator.host_manager.block_pool, LeasedHostBlockPool):
+        kv_cache_manager.leased_host_pool = coordinator.host_manager.block_pool
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator

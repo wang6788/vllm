@@ -34,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.hisparse.block_pool import LeasedHostBlockPool
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
@@ -386,6 +387,10 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def shutdown(self) -> None:
+        if self.connector_scheduler and self.connector_scheduler.coordinator:
+            pool = self.connector_scheduler.coordinator.get_host_block_pool()
+            if isinstance(pool, LeasedHostBlockPool):
+                pool.close()
         if self.connector_worker is not None:
             self.connector_worker.shutdown()
 

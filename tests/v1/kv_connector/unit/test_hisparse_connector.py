@@ -536,3 +536,54 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "active-batch"])
+def test_shared_host_recall_requires_completed_device_fence(tmp_path, busy):
+    from dataclasses import replace
+
+    from tests.v1.core.test_prefix_caching import (
+        make_hisparse_kv_cache_config,
+        make_kv_cache_manager,
+    )
+    from vllm.v1.hisparse.shared_host_pool import (
+        HostPoolPressure,
+        SharedHostBlockAllocator,
+    )
+
+    config = replace(
+        make_hisparse_kv_cache_config(8, 4),
+        hisparse_dp_pool_dir=str(tmp_path),
+        hisparse_dp_rank=0,
+        hisparse_dp_size=2,
+    )
+    manager = make_kv_cache_manager(config, max_model_len=64, hash_block_size=16)
+    pressure = HostPoolPressure(get_hisparse_coordinator(manager))
+    pool = pressure.pool
+    peer = SharedHostBlockAllocator(tmp_path, 1, 2, 4)
+    try:
+        pool.record_requirement(3, full_sequence=False)
+        grant = pool.reserve_for_step("donor", False)
+        assert grant is not None and len(grant) == 3
+        assert peer.acquire(2, 2) == []
+
+        def failed_fence():
+            # The retired pages have left the donor's APC and cannot yet be
+            # allocated by the peer while operations may still reference them.
+            assert pool.get_num_free_blocks() == 1
+            assert peer.acquire(2, 2) == []
+            raise RuntimeError("device fence failed")
+
+        if busy:
+            assert pressure.needs_drain(lambda: True, True, failed_fence)
+        with pytest.raises(RuntimeError, match="device fence failed"):
+            pressure.needs_drain(lambda: busy, False, failed_fence)
+
+        assert peer.acquire(2, 2) == []
+        assert not pressure.needs_drain(lambda: busy, False, lambda: None)
+        assert len(peer.acquire(2, 2)) == 2
+    finally:
+        peer.close()
+        pool.close()
